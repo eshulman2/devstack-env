@@ -1,0 +1,118 @@
+---
+- name: Setup DevStack on Ubuntu
+  hosts: all
+  become: yes
+  vars:
+    stack_user: stack
+    stack_home: /opt/stack
+    devstack_admin_password: 12345678
+    devstack_database_password: 12345678
+    devstack_rabbit_password: 12345678
+    devstack_service_password: 12345678
+
+  tasks:
+    - name: Update apt cache
+      apt:
+        update_cache: yes
+        cache_valid_time: 3600
+
+    - name: Install required packages
+      apt:
+        name:
+          - git
+          - python3-pip
+        state: present
+
+    - name: Create stack user
+      user:
+        name: "{{ stack_user }}"
+        home: "{{ stack_home }}"
+        shell: /bin/bash
+        create_home: yes
+        state: present
+
+    - name: Set permissions on stack home directory
+      file:
+        path: "{{ stack_home }}"
+        mode: '0755'
+        owner: "{{ stack_user }}"
+        group: "{{ stack_user }}"
+        state: directory
+
+    - name: Add stack user to sudoers
+      copy:
+        content: "{{ stack_user }} ALL=(ALL) NOPASSWD: ALL\n"
+        dest: "/etc/sudoers.d/{{ stack_user }}"
+        mode: '0440'
+        validate: 'visudo -cf %s'
+
+    - name: Clone DevStack repository
+      git:
+        repo: https://opendev.org/openstack/devstack
+        dest: "{{ stack_home }}/devstack"
+        version: stable/2025.2
+        force: yes
+      become_user: "{{ stack_user }}"
+
+    - name: Create local.conf for DevStack
+      copy:
+        content: |
+          [[local|localrc]]
+          ADMIN_PASSWORD={{ devstack_admin_password }}
+          DATABASE_PASSWORD={{ devstack_database_password }}
+          RABBIT_PASSWORD={{ devstack_rabbit_password }}
+          SERVICE_PASSWORD={{ devstack_service_password }}
+
+          # Logging
+          LOGFILE=$DEST/logs/stack.sh.log
+          VERBOSE=True
+          LOG_COLOR=True
+
+          # Network Configuration
+          HOST_IP={{ ansible_default_ipv4.address }}
+        dest: "{{ stack_home }}/devstack/local.conf"
+        owner: "{{ stack_user }}"
+        group: "{{ stack_user }}"
+        mode: '0644'
+      become_user: "{{ stack_user }}"
+
+    - name: Run DevStack stack.sh installation script
+      shell: |
+        cd {{ stack_home }}/devstack
+        ./stack.sh
+      args:
+        creates: "{{ stack_home }}/devstack/.stack.sh.completed"
+        executable: /bin/bash
+      become_user: "{{ stack_user }}"
+      async: 7200
+      poll: 30
+      register: devstack_install
+
+    - name: Create completion marker
+      file:
+        path: "{{ stack_home }}/devstack/.stack.sh.completed"
+        state: touch
+        owner: "{{ stack_user }}"
+        group: "{{ stack_user }}"
+      when: devstack_install is succeeded
+
+    - name: Display DevStack installation status
+      debug:
+        msg: "DevStack installation completed successfully! Access Horizon at http://{{ ansible_default_ipv4.address }}/dashboard with username 'admin' and password '{{ devstack_admin_password }}'"
+      when: devstack_install is succeeded
+
+    - name: Create OpenStack config directory on Ansible controller
+      file:
+        path: "{{ lookup('env', 'HOME') }}/.config/openstack"
+        state: directory
+        mode: '0755'
+      delegate_to: localhost
+      become: no
+      when: devstack_install is succeeded
+
+    - name: Copy clouds.yaml from vagrant machine to Ansible controller
+      fetch:
+        src: /etc/openstack/clouds.yaml
+        dest: "{{ lookup('env', 'HOME') }}/.config/openstack/clouds.yaml"
+        flat: yes
+      when: devstack_install is succeeded
